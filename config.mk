@@ -1,6 +1,6 @@
 # config.mk
 # lt version
-VERSION = 0.0.1
+VERSION = 1.0.0
 
 PREFIX = /usr/local
 MANPREFIX = $(PREFIX)/share/man
