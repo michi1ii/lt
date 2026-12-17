@@ -1,0 +1,31 @@
+lt - simple Wayland terminal
+============================
+lt is a minimal Wayland terminal emulator forked from suckless st,
+targeting dwl and other wlroots-based compositors.
+
+Requirements
+------------
+In order to build lt you need a C99 compiler, POSIX make, pkg-config,
+wayland-scanner, Linux input headers, wayland-protocols, and the
+development headers for:
+
+- wayland-client
+- libxkbcommon
+- pixman-1
+- fontconfig
+- freetype2
+
+Installing the terminfo entry (`make install`) also requires `tic`
+(usually provided by ncurses). Note that wlroots itself is only needed
+by the compositor (e.g. dwl), not to build or run lt.
+
+On Void Linux:
+
+    xbps-install -S base-devel pkg-config wayland-devel wayland-protocols \
+        libxkbcommon-devel pixman-devel fontconfig-devel freetype-devel \
+        linux-headers ncurses
+
+Credits:
+============================
+michi1ii on Github
+Based on st by suckless (see LICENSE for original authors).
