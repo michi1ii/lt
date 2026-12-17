@@ -1,5 +1,5 @@
 # lt - simple Wayland terminal
-
+<img width="512" height="512" alt="logo" src="https://github.com/user-attachments/assets/f46a8ce1-29f8-49ea-92a0-6e69148d182a" />
 ### [HIGHLY VIBECODED]
 
 lt is a minimal Wayland terminal emulator forked from suckless `st`, targeting `dwl` and other wlroots-based compositors. It uses native Wayland protocols (`wl_compositor`, `wl_shm`, `wl_seat`, `xdg_shell`, and optional `xdg_decoration` and `wl_data_device_manager`) with no X11 dependency.
