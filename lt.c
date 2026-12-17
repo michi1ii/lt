@@ -35,6 +35,8 @@
 #define ESC_ARG_SIZ   16
 #define STR_BUF_SIZ   ESC_BUF_SIZ
 #define STR_ARG_SIZ   ESC_ARG_SIZ
+#define HISTSIZE      2000
+#define TLINE(y)      ((y) < term.scr ? term.hist[((y) + term.histi - term.scr + HISTSIZE + 1) % HISTSIZE] : term.line[(y) - term.scr])
 
 /* macros */
 #define IS_SET(flag)		((term.mode & (flag)) != 0)
@@ -115,6 +117,10 @@ typedef struct {
 	int col;      /* nb col */
 	Line *line;   /* screen */
 	Line *alt;    /* alternate screen */
+	Line hist[HISTSIZE];
+	int histi;
+	int histn;
+	int scr;
 	int *dirty;   /* dirtyness of lines */
 	TCursor c;    /* cursor */
 	int ocx;      /* old cursor col */
@@ -1075,12 +1081,68 @@ tscrolldown(int orig, int n)
 }
 
 void
+kscrollreset(void)
+{
+	if (term.scr > 0) {
+		term.scr = 0;
+		tfulldirt();
+	}
+}
+
+void
+kscrolldown(const Arg *a)
+{
+	int n = a->i;
+	if (IS_SET(MODE_ALTSCREEN))
+		return;
+	if (n < 0)
+		n = term.row + n;
+	if (n > term.scr)
+		n = term.scr;
+	if (term.scr > 0) {
+		term.scr -= n;
+		selscroll(0, -n);
+		tfulldirt();
+	}
+}
+
+void
+kscrollup(const Arg *a)
+{
+	int n = a->i;
+	if (IS_SET(MODE_ALTSCREEN))
+		return;
+	if (n < 0)
+		n = term.row + n;
+	if (n > term.histn - term.scr)
+		n = term.histn - term.scr;
+	if (n > 0) {
+		term.scr += n;
+		selscroll(0, n);
+		tfulldirt();
+	}
+}
+
+void
 tscrollup(int orig, int n)
 {
 	int i;
 	Line temp;
 
 	LIMIT(n, 0, term.bot-orig+1);
+
+	if (orig == 0 && !IS_SET(MODE_ALTSCREEN)) {
+		for (i = 0; i < n; i++) {
+			term.histi = (term.histi + 1) % HISTSIZE;
+			temp = term.hist[term.histi];
+			term.hist[term.histi] = term.line[i];
+			term.line[i] = temp;
+			if (term.histn < HISTSIZE)
+				term.histn++;
+		}
+		if (term.scr > 0)
+			term.scr = MIN(term.scr + n, term.histn);
+	}
 
 	tclearregion(0, orig, term.col-1, orig+n-1);
 	tsetdirt(orig+n, term.bot);
@@ -2712,6 +2774,16 @@ memset(term.tabs, 0, col * sizeof(*term.tabs));
 for (bp = term.tabs + tabspaces; bp < term.tabs + col; bp += tabspaces)
 *bp = 1;
 
+	for (i = 0; i < HISTSIZE; i++) {
+		int was_null = (term.hist[i] == NULL);
+		int oldc = was_null ? 0 : term.col;
+		term.hist[i] = xrealloc(term.hist[i], col * sizeof(Glyph));
+		for (x = oldc; x < col; x++) {
+			term.hist[i][x] = (Glyph){ .u = ' ', .mode = 0,
+				.fg = defaultfg, .bg = defaultbg };
+		}
+	}
+	term.scr = 0;
 term.col = col;
 term.row = row;
 tsetscroll(0, row - 1);
@@ -2734,7 +2806,7 @@ drawregion(int x1, int y1, int x2, int y2)
 			continue;
 
 		term.dirty[y] = 0;
-		xdrawline(term.line[y], x1, y, x2);
+		xdrawline(TLINE(y), x1, y, x2);
 	}
 }
 
@@ -2755,7 +2827,8 @@ draw(void)
 		cx--;
 
 	drawregion(0, 0, term.col, term.row);
-	xdrawcursor(cx, term.c.y, term.line[term.c.y][cx],
+	if (term.scr == 0)
+		xdrawcursor(cx, term.c.y, term.line[term.c.y][cx],
 			term.ocx, term.ocy, term.line[term.ocy][term.ocx]);
 	term.ocx = cx;
 	term.ocy = term.c.y;
