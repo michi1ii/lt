@@ -69,9 +69,9 @@ static MouseShortcut mshortcuts[] = {
 	/* mask         button      function  argument             release */
 	{ WL_ANY_MOD,   BTN_MIDDLE, selpaste, {.i = 0},            1 },
 	{ ShiftMask,    WL_SCROLL_U, ttysend, {.s = "\033[5;2~"},  0 },
-	{ WL_ANY_MOD,   WL_SCROLL_U, ttysend, {.s = "\031"},       0 },
+	{ WL_ANY_MOD,   WL_SCROLL_U, kscrollup,   {.i = 3},        0 },
 	{ ShiftMask,    WL_SCROLL_D, ttysend, {.s = "\033[6;2~"},  0 },
-	{ WL_ANY_MOD,   WL_SCROLL_D, ttysend, {.s = "\005"},       0 },
+	{ WL_ANY_MOD,   WL_SCROLL_D, kscrolldown, {.i = 3},        0 },
 };
 
 #define MODKEY Mod1Mask
@@ -86,6 +86,8 @@ static Shortcut shortcuts[] = {
 	{ TERMMOD,      XKB_KEY_Prior,      zoom,           {.f = +1} },
 	{ TERMMOD,      XKB_KEY_Next,       zoom,           {.f = -1} },
 	{ TERMMOD,      XKB_KEY_Home,       zoomreset,      {.f =  0} },
+	{ ShiftMask,    XKB_KEY_Page_Up,    kscrollup,      {.i = -1} },
+	{ ShiftMask,    XKB_KEY_Page_Down,  kscrolldown,    {.i = -1} },
 	{ TERMMOD,      XKB_KEY_C,          clipcopy,       {.i =  0} },
 	{ TERMMOD,      XKB_KEY_V,          clippaste,      {.i =  0} },
 	{ TERMMOD,      XKB_KEY_Y,          selpaste,       {.i =  0} },
