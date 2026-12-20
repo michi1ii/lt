@@ -947,8 +947,13 @@ ttyresize(int tw, int th)
 void
 ttyhangup(void)
 {
-	/* Send SIGHUP to shell */
-	kill(pid, SIGHUP);
+	/* Send SIGHUP to shell process group and close pty master */
+	if (pid > 0)
+		kill(-pid, SIGHUP);
+	if (cmdfd >= 0) {
+		close(cmdfd);
+		cmdfd = -1;
+	}
 }
 
 int
@@ -2814,6 +2819,19 @@ void
 draw(void)
 {
 	int cx = term.c.x, ocx = term.ocx, ocy = term.ocy;
+	int y, dirty = (cx != ocx || term.c.y != ocy);
+	static int oscr = -1;
+
+	if (term.scr != oscr) {
+		dirty = 1;
+		oscr = term.scr;
+	}
+	for (y = 0; !dirty && y < term.row; y++) {
+		if (term.dirty[y])
+			dirty = 1;
+	}
+	if (!dirty)
+		return;
 
 	if (!xstartdraw())
 		return;

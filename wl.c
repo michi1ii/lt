@@ -1010,6 +1010,67 @@ ptr_enter(void *data, struct wl_pointer *ptr, uint32_t serial,
 	wl.ptr_x = wl_fixed_to_int(sx);
 	wl.ptr_y = wl_fixed_to_int(sy);
 }
+
+static void
+mousereport(uint button, int rel)
+{
+	char buf[40];
+	int len, code;
+	int x = evcol_px(wl.ptr_x);
+	int y = evrow_px(wl.ptr_y);
+
+	if (!IS_SET(MODE_MOUSEX10)) {
+		code = 0;
+		if (wl.mods & ShiftMask)
+			code |= 4;
+		if (wl.mods & Mod1Mask)
+			code |= 8;
+		if (wl.mods & ControlMask)
+			code |= 16;
+	} else {
+		if (rel)
+			return;
+		code = 0;
+	}
+
+	if (rel == 2) {
+		code += 32;
+		if (wl.buttons & 1)
+			code += 0;
+		else if (wl.buttons & 2)
+			code += 1;
+		else if (wl.buttons & 4)
+			code += 2;
+		else
+			code += 3;
+	} else if (button == BTN_LEFT) {
+		code += 0;
+	} else if (button == BTN_MIDDLE) {
+		code += 1;
+	} else if (button == BTN_RIGHT) {
+		code += 2;
+	} else if (button == WL_SCROLL_U) {
+		code += 64;
+	} else if (button == WL_SCROLL_D) {
+		code += 65;
+	} else {
+		return;
+	}
+
+	if (IS_SET(MODE_MOUSESGR)) {
+		len = snprintf(buf, sizeof(buf), "\033[<%d;%d;%d%c",
+		               code, x + 1, y + 1, rel == 1 ? 'm' : 'M');
+	} else if (x < 223 && y < 223) {
+		if (rel == 1)
+			code = (code & ~3) + 3;
+		len = snprintf(buf, sizeof(buf), "\033[M%c%c%c",
+		               32 + code, 32 + x + 1, 32 + y + 1);
+	} else {
+		return;
+	}
+	ttywrite(buf, (size_t)len, 0);
+}
+
 static void
 ptr_leave(void *data, struct wl_pointer *ptr, uint32_t serial,
 		  struct wl_surface *surf)
@@ -1031,6 +1092,7 @@ ptr_motion(void *data, struct wl_pointer *ptr, uint32_t time,
 	if (wl.buttons & 1)
 		selextend(evcol_px(wl.ptr_x), evrow_px(wl.ptr_y), SEL_REGULAR, 0);
 }
+
 static void
 ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint32_t time,
 		   uint32_t button, uint32_t state)
@@ -1041,19 +1103,38 @@ ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint32_t time,
 	(void)ptr;
 	(void)time;
 	wl.serial = serial;
+	if (button == BTN_LEFT) {
+		if (!rel)
+			wl.buttons |= 1;
+		else
+			wl.buttons &= ~1;
+	} else if (button == BTN_MIDDLE) {
+		if (!rel)
+			wl.buttons |= 2;
+		else
+			wl.buttons &= ~2;
+	} else if (button == BTN_RIGHT) {
+		if (!rel)
+			wl.buttons |= 4;
+		else
+			wl.buttons &= ~4;
+	}
+	if (IS_SET(MODE_MOUSE) && !(wl.mods & forcemousemod)) {
+		mousereport(button, rel);
+		return;
+	}
 	for (i = 0; i < LEN(mshortcuts); i++) {
 		if (mshortcuts[i].release == rel && mshortcuts[i].button == button &&
 			(match(mshortcuts[i].mod, wl.mods) ||
 			match(mshortcuts[i].mod, wl.mods & ~forcemousemod))) {
 			mshortcuts[i].func(&mshortcuts[i].arg);
-		return;
-			}
+			return;
+		}
 	}
 	if (button == BTN_LEFT) {
 		if (!rel) {
 			struct timespec now;
 			int snap = 0;
-			wl.buttons |= 1;
 			clock_gettime(CLOCK_MONOTONIC, &now);
 			if (TIMEDIFF(now, tclick2) <= tripleclicktimeout)
 				snap = SNAP_LINE;
@@ -1063,12 +1144,12 @@ ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint32_t time,
 			tclick1 = now;
 			selstart(evcol_px(wl.ptr_x), evrow_px(wl.ptr_y), snap);
 		} else {
-			wl.buttons &= ~1;
 			selextend(evcol_px(wl.ptr_x), evrow_px(wl.ptr_y), SEL_REGULAR, 1);
 			xsetsel(getsel());
 		}
 	}
 }
+
 static void
 ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time,
 		 uint32_t axis, wl_fixed_t value)
@@ -1088,6 +1169,7 @@ ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time,
 		}
 	}
 }
+
 static void
 ptr_frame(void *data, struct wl_pointer *ptr)
 {
@@ -1381,6 +1463,14 @@ usage(void)
 	die("usage: %s [-aiv] [-c class] [-f font] [-n name] [-o file]"
 	" [-T title] [-t title] [[-e] command [args ...]]\n", argv0);
 }
+
+static void
+sigterm(int sig)
+{
+	(void)sig;
+	wl.closed = 1;
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1426,6 +1516,13 @@ main(int argc, char *argv[])
 	if (!opt_title)
 		opt_title = (opt_line || !opt_cmd) ? "lt" : opt_cmd[0];
 	setlocale(LC_CTYPE, "");
+	{
+	  struct sigaction sa;
+	  memset(&sa, 0, sizeof(sa));
+	  sa.sa_handler = sigterm;
+	  sigaction(SIGTERM, &sa, NULL);
+	  sigaction(SIGHUP, &sa, NULL);
+	}
 	cols = MAX(cols, 1);
 	rows = MAX(rows, 1);
 	tnew(cols, rows);
