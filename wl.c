@@ -462,8 +462,8 @@ draw_glyph(Glyph g, int col, int row)
 	Color bg = resolve_color(g.bg);
 	Font *f = &dc.font;
 
-	if ((g.mode & ATTR_BOLD_FAINT) == ATTR_BOLD && BETWEEN(g.fg, 0, 7))
-		fg = dc.col[g.fg + 8];
+	/* if ((g.mode & ATTR_BOLD_FAINT) == ATTR_BOLD && BETWEEN(g.fg, 0, 7))
+	 *  fg = dc.col[g.fg + 8]; */
 	if (IS_SET(MODE_REVERSE)) {
 		Color t = fg;
 		fg = bg;
@@ -1238,26 +1238,232 @@ static const struct wl_seat_listener seat_listener = {
 	.capabilities = seat_caps,
 	.name = seat_name,
 };
+
+static struct wl_data_offer *dnd_offer = NULL;
+static int dnd_has_uri = 0;
+
+static void
+offer_offer(void *data, struct wl_data_offer *offer, const char *mime)
+{
+  (void)data;
+  if (offer == dnd_offer && mime && strcmp(mime, "text/uri-list") == 0)
+    dnd_has_uri = 1;
+}
+
+static void
+offer_source_actions(void *data, struct wl_data_offer *offer, uint32_t actions)
+{
+  (void)data;
+  (void)offer;
+  (void)actions;
+}
+
+static void
+offer_action(void *data, struct wl_data_offer *offer, uint32_t action)
+{
+  (void)data;
+  (void)offer;
+  (void)action;
+}
+
+static const struct wl_data_offer_listener dnd_offer_listener = {
+  .offer = offer_offer,
+  .source_actions = offer_source_actions,
+  .action = offer_action,
+};
+
+static int
+hexval(int c)
+{
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'a' && c <= 'f')
+    return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F')
+    return c - 'A' + 10;
+  return -1;
+}
+
+static void
+emit_shell_path(const char *path, int first)
+{
+  const char *p;
+  int need_quote = 0;
+
+  if (!first)
+    ttywrite(" ", 1, 1);
+  for (p = path; *p; p++) {
+    unsigned char c = (unsigned char)*p;
+    if (c <= ' ' || strchr("'\"\\$`!*?()[]{}<>|&;#~", *p)) {
+      need_quote = 1;
+      break;
+    }
+  }
+  if (!need_quote) {
+    ttywrite(path, strlen(path), 1);
+    return;
+  }
+  ttywrite("'", 1, 1);
+  for (p = path; *p; p++) {
+    if (*p == '\'')
+      ttywrite("'\\''", 4, 1);
+    else
+      ttywrite(p, 1, 1);
+  }
+  ttywrite("'", 1, 1);
+}
+
+static void
+paste_uri_list(char *raw)
+{
+  char *line, *saveptr = NULL;
+  int first = 1;
+
+  for (line = strtok_r(raw, "\r\n", &saveptr); line;
+       line = strtok_r(NULL, "\r\n", &saveptr)) {
+    char *src, *dst, *decoded;
+    if (!*line || *line == '#')
+      continue;
+    if (strncmp(line, "file://localhost/", 17) == 0)
+      src = line + 16;
+    else if (strncmp(line, "file://", 7) == 0)
+      src = line + 7;
+    else
+      src = line;
+    decoded = xmalloc(strlen(src) + 1);
+    dst = decoded;
+    while (*src) {
+      if (src[0] == '%' && hexval(src[1]) >= 0 && hexval(src[2]) >= 0) {
+	*dst++ = (char)((hexval(src[1]) << 4) | hexval(src[2]));
+	src += 3;
+      } else {
+	*dst++ = *src++;
+      }
+    }
+    *dst = '\0';
+    emit_shell_path(decoded, first);
+    first = 0;
+    free(decoded);
+  }
+}
+
 static void
 ddev_offer(void *data, struct wl_data_device *dd, struct wl_data_offer *offer)
 {
-	(void)data;
-	(void)dd;
-	(void)offer;
+  (void)data;
+  (void)dd;
+  if (dnd_offer && dnd_offer != wl.clip_offer)
+    wl_data_offer_destroy(dnd_offer);
+  dnd_offer = offer;
+  dnd_has_uri = 0;
+  if (offer)
+    wl_data_offer_add_listener(offer, &dnd_offer_listener, NULL);
 }
+
+static void
+ddev_enter(void *data, struct wl_data_device *dd, uint32_t serial,
+	   struct wl_surface *surf, wl_fixed_t x, wl_fixed_t y,
+	   struct wl_data_offer *offer)
+{
+  (void)data;
+  (void)dd;
+  (void)surf;
+  (void)x;
+  (void)y;
+  if (offer != dnd_offer) {
+    dnd_offer = offer;
+    dnd_has_uri = 1;
+  }
+  if (offer) {
+    wl_data_offer_accept(offer, serial, dnd_has_uri ? "text/uri-list" : NULL);
+    wl_data_offer_set_actions(offer,
+			      WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+			      WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+  }
+}
+
+static void
+ddev_leave(void *data, struct wl_data_device *dd)
+{
+  (void)data;
+  (void)dd;
+  if (dnd_offer && dnd_offer != wl.clip_offer)
+    wl_data_offer_destroy(dnd_offer);
+  dnd_offer = NULL;
+  dnd_has_uri = 0;
+}
+
+static void
+ddev_motion(void *data, struct wl_data_device *dd, uint32_t time,
+	    wl_fixed_t x, wl_fixed_t y)
+{
+  (void)data;
+  (void)dd;
+  (void)time;
+  (void)x;
+  (void)y;
+  if (dnd_offer)
+    wl_data_offer_accept(dnd_offer, wl.serial,
+			 dnd_has_uri ? "text/uri-list" : NULL);
+}
+
+static void
+ddev_drop(void *data, struct wl_data_device *dd)
+{
+  int pfd[2];
+  char chunk[4096], *buf = NULL;
+  size_t len = 0;
+  ssize_t n;
+  (void)data;
+  (void)dd;
+
+  if (!dnd_offer || !dnd_has_uri || pipe(pfd) < 0)
+    goto done;
+  wl_data_offer_receive(dnd_offer, "text/uri-list", pfd[1]);
+  wl_display_flush(wl.dpy);
+  close(pfd[1]);
+  while ((n = read(pfd[0], chunk, sizeof(chunk))) > 0) {
+    buf = xrealloc(buf, len + (size_t)n + 1);
+    memcpy(buf + len, chunk, (size_t)n);
+    len += (size_t)n;
+  }
+  close(pfd[0]);
+  if (buf) {
+    buf[len] = '\0';
+    paste_uri_list(buf);
+    free(buf);
+  }
+  wl_data_offer_finish(dnd_offer);
+ done:
+  if (dnd_offer && dnd_offer != wl.clip_offer)
+    wl_data_offer_destroy(dnd_offer);
+  dnd_offer = NULL;
+  dnd_has_uri = 0;
+}
+
 static void
 ddev_selection(void *data, struct wl_data_device *dd, struct wl_data_offer *offer)
 {
-	(void)data;
-	(void)dd;
-	if (wl.clip_offer && wl.clip_offer != offer)
-		wl_data_offer_destroy(wl.clip_offer);
-	wl.clip_offer = offer;
+  (void)data;
+  (void)dd;
+  if (offer == dnd_offer) {
+    dnd_offer = NULL;
+    dnd_has_uri = 0;
+  }
+  if (wl.clip_offer && wl.clip_offer != offer)
+    wl_data_offer_destroy(wl.clip_offer);
+  wl.clip_offer = offer;
 }
+
 static const struct wl_data_device_listener ddev_listener = {
-	.data_offer = ddev_offer,
-	.selection = ddev_selection,
+  .data_offer = ddev_offer,
+  .enter = ddev_enter,
+  .leave = ddev_leave,
+  .motion = ddev_motion,
+  .drop = ddev_drop,
+  .selection = ddev_selection,
 };
+
 static void
 wm_ping(void *data, struct xdg_wm_base *wm, uint32_t serial)
 {
