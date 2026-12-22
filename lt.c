@@ -414,11 +414,16 @@ int
 tlinelen(int y)
 {
 	int i = term.col;
+	Line line;
 
-	if (term.line[y][i - 1].mode & ATTR_WRAP)
+	if (y < term.scr - term.histn || y >= term.row)
+		return 0;
+	line = TLINE(y);
+
+	if (line[i - 1].mode & ATTR_WRAP)
 		return i;
 
-	while (i > 0 && term.line[y][i - 1].u == ' ')
+	while (i > 0 && line[i - 1].u == ' ')
 		--i;
 
 	return i;
@@ -521,13 +526,16 @@ selsnap(int *x, int *y, int direction)
 	int delim, prevdelim;
 	const Glyph *gp, *prevgp;
 
+	if (*y < term.scr - term.histn || *y >= term.row)
+		return;
+
 	switch (sel.snap) {
 	case SNAP_WORD:
 		/*
 		 * Snap around if the word wraps around at the end or
 		 * beginning of a line.
 		 */
-		prevgp = &term.line[*y][*x];
+		prevgp = &TLINE(*y)[*x];
 		prevdelim = ISDELIM(prevgp->u);
 		for (;;) {
 			newx = *x + direction;
@@ -542,14 +550,14 @@ selsnap(int *x, int *y, int direction)
 					yt = *y, xt = *x;
 				else
 					yt = newy, xt = newx;
-				if (!(term.line[yt][xt].mode & ATTR_WRAP))
+				if (!(TLINE(yt)[xt].mode & ATTR_WRAP))
 					break;
 			}
 
 			if (newx >= tlinelen(newy))
 				break;
 
-			gp = &term.line[newy][newx];
+			gp = &TLINE(newy)[newx];
 			delim = ISDELIM(gp->u);
 			if (!(gp->mode & ATTR_WDUMMY) && (delim != prevdelim
 					|| (delim && gp->u != prevgp->u)))
@@ -570,14 +578,14 @@ selsnap(int *x, int *y, int direction)
 		*x = (direction < 0) ? 0 : term.col - 1;
 		if (direction < 0) {
 			for (; *y > 0; *y += direction) {
-				if (!(term.line[*y-1][term.col-1].mode
+				if (!(TLINE(*y-1)[term.col-1].mode
 						& ATTR_WRAP)) {
 					break;
 				}
 			}
 		} else if (direction > 0) {
 			for (; *y < term.row-1; *y += direction) {
-				if (!(term.line[*y][term.col-1].mode
+				if (!(TLINE(*y)[term.col-1].mode
 						& ATTR_WRAP)) {
 					break;
 				}
@@ -601,21 +609,27 @@ getsel(void)
 	ptr = str = xmalloc(bufsize);
 
 	/* append every set & selected glyph to the selection */
+	/* append every set & selected glyph to the selection */
 	for (y = sel.nb.y; y <= sel.ne.y; y++) {
+		Line line;
+		if (y < term.scr - term.histn || y >= term.row)
+			continue;
+		line = TLINE(y);
 		if ((linelen = tlinelen(y)) == 0) {
 			*ptr++ = '\n';
 			continue;
 		}
 
 		if (sel.type == SEL_RECTANGULAR) {
-			gp = &term.line[y][sel.nb.x];
+			gp = &line[sel.nb.x];
 			lastx = sel.ne.x;
 		} else {
-			gp = &term.line[y][sel.nb.y == y ? sel.nb.x : 0];
+			gp = &line[sel.nb.y == y ? sel.nb.x : 0];
 			lastx = (sel.ne.y == y) ? sel.ne.x : term.col-1;
 		}
-		last = &term.line[y][MIN(lastx, linelen-1)];
-		while (last >= gp && last->u == ' ')
+		last = &line[MIN(lastx, linelen-1)];
+
+	        while (last >= gp && last->u == ' ')
 			--last;
 
 		for ( ; gp <= last; ++gp) {
@@ -879,51 +893,31 @@ ttywriteraw(const char *s, size_t n)
 {
 	fd_set wfd, rfd;
 	ssize_t r;
-	size_t lim = 256;
+	size_t lim = 4096;
 
-	/*
-	 * Remember that we are using a pty, which might be a modem line.
-	 * Writing too much will clog the line. That's why we are doing this
-	 * dance.
-	 * FIXME: Migrate the world to Plan 9.
-	 */
 	while (n > 0) {
 		FD_ZERO(&wfd);
 		FD_ZERO(&rfd);
 		FD_SET(cmdfd, &wfd);
 		FD_SET(cmdfd, &rfd);
 
-		/* Check if we can write. */
 		if (pselect(cmdfd+1, &rfd, &wfd, NULL, NULL, NULL) < 0) {
 			if (errno == EINTR)
 				continue;
 			die("select failed: %s\n", strerror(errno));
 		}
 		if (FD_ISSET(cmdfd, &wfd)) {
-			/*
-			 * Only write the bytes written by ttywrite() or the
-			 * default of 256. This seems to be a reasonable value
-			 * for a serial line. Bigger values might clog the I/O.
-			 */
-			if ((r = write(cmdfd, s, (n < lim)? n : lim)) < 0)
+			if ((r = write(cmdfd, s, (n < lim) ? n : lim)) < 0)
 				goto write_error;
-			if (r < n) {
-				/*
-				 * We weren't able to write out everything.
-				 * This means the buffer is getting full
-				 * again. Empty it.
-				 */
-				if (n < lim)
-					lim = ttyread();
+			if ((size_t)r < n) {
 				n -= r;
 				s += r;
 			} else {
-				/* All bytes have been written. */
 				break;
 			}
 		}
 		if (FD_ISSET(cmdfd, &rfd))
-			lim = ttyread();
+			ttyread();
 	}
 	return;
 
@@ -1149,7 +1143,7 @@ tscrollup(int orig, int n)
 			term.scr = MIN(term.scr + n, term.histn);
 	}
 
-	tclearregion(0, orig, term.col-1, orig+n-1);
+        	tclearregion(0, orig, term.col-1, orig+n-1);
 	tsetdirt(orig+n, term.bot);
 
 	for (i = orig; i <= term.bot-n; i++) {
@@ -1158,27 +1152,40 @@ tscrollup(int orig, int n)
 		term.line[i+n] = temp;
 	}
 
-	selscroll(orig, -n);
+	if (term.scr == 0)
+		selscroll(orig, -n);
 }
 
 void
 selscroll(int orig, int n)
 {
-	if (sel.ob.x == -1 || sel.alt != IS_SET(MODE_ALTSCREEN))
-		return;
+  if (sel.ob.x == -1 || sel.alt != IS_SET(MODE_ALTSCREEN))
+    return;
 
-	if (BETWEEN(sel.nb.y, orig, term.bot) != BETWEEN(sel.ne.y, orig, term.bot)) {
-		selclear();
-	} else if (BETWEEN(sel.nb.y, orig, term.bot)) {
-		sel.ob.y += n;
-		sel.oe.y += n;
-		if (sel.ob.y < term.top || sel.ob.y > term.bot ||
-		    sel.oe.y < term.top || sel.oe.y > term.bot) {
-			selclear();
-		} else {
-			selnormalize();
-		}
-	}
+  if (orig == 0) {
+    sel.ob.y += n;
+    sel.oe.y += n;
+    if (sel.ob.y < -HISTSIZE || sel.oe.y < -HISTSIZE ||
+	sel.ob.y >= term.row + HISTSIZE || sel.oe.y >= term.row + HISTSIZE) {
+      selclear();
+    } else {
+      selnormalize();
+    }
+    return;
+  }
+
+  if (BETWEEN(sel.nb.y, orig, term.bot) != BETWEEN(sel.ne.y, orig, term.bot)) {
+    selclear();
+  } else if (BETWEEN(sel.nb.y, orig, term.bot)) {
+    sel.ob.y += n;
+    sel.oe.y += n;
+    if (sel.ob.y < term.top || sel.ob.y > term.bot ||
+	sel.oe.y < term.top || sel.oe.y > term.bot) {
+      selclear();
+    } else {
+      selnormalize();
+    }
+  }
 }
 
 void
@@ -2636,104 +2643,118 @@ static void
 treflow_screen(Line **lines_ptr, int oldcol, int oldrow, int col, int row,
                int *cx, int *cy)
 {
-Line *old = *lines_ptr;
-Line *neu = xmalloc(row * sizeof(Line));
-Glyph blank = { .u = ' ', .mode = 0,
-                .fg = term.c.attr.fg, .bg = term.c.attr.bg };
-int i, y, x, dst_y = 0, dst_x = 0;
-int ncx = 0, ncy = 0, cur_set = 0;
+	Line *old = *lines_ptr;
+	Line *neu = xmalloc(row * sizeof(Line));
+	Glyph blank = { .u = ' ', .mode = 0,
+	                .fg = term.c.attr.fg, .bg = term.c.attr.bg };
+	int i, y, x, dst_y = 0, dst_x = 0;
+	int ncx = 0, ncy = 0, cur_set = 0;
+	int eff_row = oldrow;
+	int cap = MAX(row, oldrow * 2 + 4);
+	Line *buf = xmalloc(cap * sizeof(Line));
 
-/* Собираем все логические строки в динамический массив новых строк */
-int cap = MAX(row, oldrow * 2 + 4);
-Line *buf = xmalloc(cap * sizeof(Line));
-buf[0] = xmalloc(col * sizeof(Glyph));
-for (x = 0; x < col; x++)
-buf[0][x] = blank;
+	while (eff_row > *cy + 1) {
+		int empty = 1;
+		for (x = 0; x < oldcol; x++) {
+			if (old[eff_row - 1][x].u != ' ' ||
+			    (old[eff_row - 1][x].mode & ATTR_WRAP)) {
+				empty = 0;
+				break;
+			}
+		}
+		if (!empty)
+			break;
+		eff_row--;
+	}
 
-for (y = 0; y < oldrow; y++) {
-int wrapped = (oldcol > 0 &&
-               (old[y][oldcol - 1].mode & ATTR_WRAP) != 0);
-int len = oldcol;
-if (!wrapped) {
-while (len > 0 && old[y][len - 1].u == ' ' &&
-       !(old[y][len - 1].mode & ATTR_WRAP))
-len--;
-}
-if (len == 0 && y == *cy) {
-ncx = MIN(*cx, col - 1);
-ncy = dst_y;
-cur_set = 1;
-}
-for (x = 0; x < len; x++) {
-Glyph g = old[y][x];
-int w = (g.mode & ATTR_WIDE) ? 2 : 1;
-if (g.mode & ATTR_WDUMMY)
-continue;
-g.mode &= ~ATTR_WRAP;
-if (y == *cy && x == *cx) {
-ncx = dst_x;
-ncy = dst_y;
-cur_set = 1;
-}
-if (dst_x + w > col) {
-if (dst_x > 0)
-buf[dst_y][dst_x - 1].mode |= ATTR_WRAP;
-dst_y++;
-dst_x = 0;
-if (dst_y >= cap) {
-cap *= 2;
-buf = xrealloc(buf, cap * sizeof(Line));
-}
-buf[dst_y] = xmalloc(col * sizeof(Glyph));
-for (i = 0; i < col; i++)
-buf[dst_y][i] = blank;
-}
-buf[dst_y][dst_x] = g;
-if (w == 2 && dst_x + 1 < col) {
-Glyph dum = blank;
-dum.mode = ATTR_WDUMMY;
-dum.u = '\0';
-buf[dst_y][dst_x + 1] = dum;
-}
-dst_x += w;
-}
-if (y == *cy && !cur_set) {
-ncx = MIN(dst_x, col - 1);
-ncy = dst_y;
-cur_set = 1;
-}
-if (!wrapped && y + 1 < oldrow) {
-dst_y++;
-dst_x = 0;
-if (dst_y >= cap) {
-cap *= 2;
-buf = xrealloc(buf, cap * sizeof(Line));
-}
-buf[dst_y] = xmalloc(col * sizeof(Glyph));
-for (i = 0; i < col; i++)
-buf[dst_y][i] = blank;
-}
-}
+	buf[0] = xmalloc(col * sizeof(Glyph));
+	for (x = 0; x < col; x++)
+		buf[0][x] = blank;
 
-int total = dst_y + 1;
-int start = total > row ? total - row : 0;
-for (i = 0; i < start; i++)
-free(buf[i]);
-for (i = 0; i < row; i++) {
-if (start + i < total) {
-neu[i] = buf[start + i];
-} else {
-neu[i] = xmalloc(col * sizeof(Glyph));
-for (x = 0; x < col; x++)
-neu[i][x] = blank;
-}
-}
-free(buf);
-for (y = 0; y < oldrow; y++)
-free(old[y]);
-free(old);
+	for (y = 0; y < eff_row; y++) {
+		int wrapped = (oldcol > 0 &&
+		               (old[y][oldcol - 1].mode & ATTR_WRAP) != 0);
+		int len = oldcol;
+		if (!wrapped) {
+			while (len > 0 && old[y][len - 1].u == ' ' &&
+			       !(old[y][len - 1].mode & ATTR_WRAP))
+				len--;
+		}
+		if (len == 0 && y == *cy) {
+			ncx = MIN(*cx, col - 1);
+			ncy = dst_y;
+			cur_set = 1;
+		}
+		for (x = 0; x < len; x++) {
+			Glyph g = old[y][x];
+			int w = (g.mode & ATTR_WIDE) ? 2 : 1;
+			if (g.mode & ATTR_WDUMMY)
+				continue;
+			g.mode &= ~ATTR_WRAP;
+			if (y == *cy && x == *cx) {
+				ncx = dst_x;
+				ncy = dst_y;
+				cur_set = 1;
+			}
+			if (dst_x + w > col) {
+				if (dst_x > 0)
+					buf[dst_y][dst_x - 1].mode |= ATTR_WRAP;
+				dst_y++;
+				dst_x = 0;
+				if (dst_y >= cap) {
+					cap *= 2;
+					buf = xrealloc(buf, cap * sizeof(Line));
+				}
+				buf[dst_y] = xmalloc(col * sizeof(Glyph));
+				for (i = 0; i < col; i++)
+					buf[dst_y][i] = blank;
+			}
+			buf[dst_y][dst_x] = g;
+			if (w == 2 && dst_x + 1 < col) {
+				Glyph dum = blank;
+				dum.mode = ATTR_WDUMMY;
+				dum.u = '\0';
+				buf[dst_y][dst_x + 1] = dum;
+			}
+			dst_x += w;
+		}
+		if (y == *cy && !cur_set) {
+			ncx = MIN(dst_x, col - 1);
+			ncy = dst_y;
+			cur_set = 1;
+		}
+		if (!wrapped && y + 1 < eff_row) {
+			dst_y++;
+			dst_x = 0;
+			if (dst_y >= cap) {
+				cap *= 2;
+				buf = xrealloc(buf, cap * sizeof(Line));
+			}
+			buf[dst_y] = xmalloc(col * sizeof(Glyph));
+			for (i = 0; i < col; i++)
+				buf[dst_y][i] = blank;
+		}
+	}
 
-*lines_ptr = neu;
+	int total = dst_y + 1;
+	int start = total > row ? total - row : 0;
+	for (i = 0; i < start; i++)
+		free(buf[i]);
+	for (i = 0; i < row; i++) {
+		if (start + i < total) {
+			neu[i] = buf[start + i];
+		} else {
+			neu[i] = xmalloc(col * sizeof(Glyph));
+			for (x = 0; x < col; x++)
+				neu[i][x] = blank;
+		}
+	}
+	free(buf);
+	for (y = 0; y < oldrow; y++)
+		free(old[y]);
+	free(old);
+
+	*lines_ptr = neu;
 	ncy -= start;
 	LIMIT(ncx, 0, col - 1);
 	LIMIT(ncy, 0, row - 1);

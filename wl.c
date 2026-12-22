@@ -18,9 +18,11 @@
 #include <fontconfig/fontconfig.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_SYNTHESIS_H
 #include <pixman.h>
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
+#define GLYPH_CACHE_SIZE 512
 
 #include "xdg-shell-client-protocol.h"
 #include "xdg-decoration-client-protocol.h"
@@ -424,6 +426,9 @@ xloadfonts(const char *fontstr, double fontsize)
 	win.cw = MAX(1, (int)ceilf(dc.font.width * cwscale));
 	win.ch = MAX(1, (int)ceilf(dc.font.height * chscale));
 
+	FcPatternDel(pat, FC_STYLE);
+	FcPatternDel(pat, FC_FULLNAME);
+
 	FcPatternDel(pat, FC_SLANT);
 	FcPatternAddInteger(pat, FC_SLANT, FC_SLANT_ITALIC);
 	if (load_face(&dc.ifont, pat, usedfontsize))
@@ -452,6 +457,176 @@ resolve_color(uint32_t c)
 	return dc.col[defaultfg];
 }
 
+static int
+draw_block(Rune u, int x, int y, int w, int h, Color fg)
+{
+  int hw = w / 2, hh = h / 2;
+
+  if (u < 0x2580 || u > 0x259F)
+    return 0;
+
+  switch (u) {
+  case 0x2580: /* ▀ upper half */
+    fill_rect(x, y, w, hh, fg);
+    return 1;
+  case 0x2581: case 0x2582: case 0x2583: case 0x2584: /* ▁..▄ lower 1/8..4/8 */
+  case 0x2585: case 0x2586: case 0x2587: {            /* ▅..▇ lower 5/8..7/8 */
+    int bh = (h * (u - 0x2580) + 4) / 8;
+    fill_rect(x, y + h - bh, w, bh, fg);
+    return 1;
+  }
+  case 0x2588: /* █ full block */
+    fill_rect(x, y, w, h, fg);
+    return 1;
+  case 0x2589: case 0x258A: case 0x258B: case 0x258C: /* ▉..▌ left 7/8..4/8 */
+  case 0x258D: case 0x258E: case 0x258F: {            /* ▍..▏ left 3/8..1/8 */
+    int bw = (w * (0x2590 - u) + 4) / 8;
+    fill_rect(x, y, bw, h, fg);
+    return 1;
+  }
+  case 0x2590: /* ▐ right half */
+    fill_rect(x + hw, y, w - hw, h, fg);
+    return 1;
+  case 0x2594: { /* ▔ upper 1/8 */
+    int bh = MAX(1, (h + 4) / 8);
+    fill_rect(x, y, w, bh, fg);
+    return 1;
+  }
+  case 0x2595: { /* ▕ right 1/8 */
+    int bw = MAX(1, (w + 4) / 8);
+    fill_rect(x + w - bw, y, bw, h, fg);
+    return 1;
+  }
+  case 0x2596: /* ▖ quadrant lower left */
+    fill_rect(x, y + hh, hw, h - hh, fg);
+    return 1;
+  case 0x2597: /* ▗ quadrant lower right */
+    fill_rect(x + hw, y + hh, w - hw, h - hh, fg);
+    return 1;
+  case 0x2598: /* ▘ quadrant upper left */
+    fill_rect(x, y, hw, hh, fg);
+    return 1;
+  case 0x2599: /* ▙ upper left + lower left + lower right */
+    fill_rect(x, y, hw, h, fg);
+    fill_rect(x + hw, y + hh, w - hw, h - hh, fg);
+    return 1;
+  case 0x259A: /* ▚ upper left + lower right */
+    fill_rect(x, y, hw, hh, fg);
+    fill_rect(x + hw, y + hh, w - hw, h - hh, fg);
+    return 1;
+  case 0x259B: /* ▛ upper left + upper right + lower left */
+    fill_rect(x, y, w, hh, fg);
+    fill_rect(x, y + hh, hw, h - hh, fg);
+    return 1;
+  case 0x259C: /* ▜ upper left + upper right + lower right */
+    fill_rect(x, y, w, hh, fg);
+    fill_rect(x + hw, y + hh, w - hw, h - hh, fg);
+    return 1;
+  case 0x259D: /* ▝ quadrant upper right */
+    fill_rect(x + hw, y, w - hw, hh, fg);
+    return 1;
+  case 0x259E: /* ▞ upper right + lower left */
+    fill_rect(x + hw, y, w - hw, hh, fg);
+    fill_rect(x, y + hh, hw, h - hh, fg);
+    return 1;
+  case 0x259F: /* ▟ upper right + lower left + lower right */
+    fill_rect(x + hw, y, w - hw, h, fg);
+    fill_rect(x, y + hh, hw, h - hh, fg);
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+typedef struct {
+	Rune u;
+	FT_Face face;
+	int bold;
+	pixman_image_t *mask;
+	uint8_t *buf;
+	int w, h;
+	int left, top;
+} GlyphCacheEntry;
+
+static GlyphCacheEntry gcache[GLYPH_CACHE_SIZE];
+
+static void
+clear_glyph_cache(void)
+{
+	int i;
+	for (i = 0; i < GLYPH_CACHE_SIZE; i++) {
+		if (gcache[i].mask) {
+			pixman_image_unref(gcache[i].mask);
+			gcache[i].mask = NULL;
+		}
+		free(gcache[i].buf);
+		gcache[i].buf = NULL;
+		gcache[i].face = NULL;
+		gcache[i].u = 0;
+	}
+}
+
+static GlyphCacheEntry *
+get_cached_glyph(Font *f, Rune u, int need_bold, int *is_bitmap_out)
+{
+	unsigned int idx = ((unsigned int)u * 2654435761U ^
+	                    (unsigned int)(uintptr_t)f->face ^
+	                    (unsigned int)need_bold) % GLYPH_CACHE_SIZE;
+	GlyphCacheEntry *e = &gcache[idx];
+
+	if (e->mask && e->u == u && e->face == f->face && e->bold == need_bold) {
+		*is_bitmap_out = (f->face->glyph->format == FT_GLYPH_FORMAT_BITMAP);
+		return e;
+	}
+
+	if (FT_Load_Char(f->face, u, FT_LOAD_DEFAULT) != 0)
+		return NULL;
+
+	int is_bm = (f->face->glyph->format == FT_GLYPH_FORMAT_BITMAP);
+	*is_bitmap_out = is_bm;
+	if (need_bold && !is_bm)
+		FT_GlyphSlot_Embolden(f->face->glyph);
+	FT_Render_Glyph(f->face->glyph, FT_RENDER_MODE_NORMAL);
+
+	FT_Bitmap *bm = &f->face->glyph->bitmap;
+	if (bm->width == 0 || bm->rows == 0 || bm->pixel_mode != FT_PIXEL_MODE_GRAY)
+		return NULL;
+
+	if (e->mask) {
+		pixman_image_unref(e->mask);
+		e->mask = NULL;
+	}
+	free(e->buf);
+	e->buf = NULL;
+
+	int stride = ((int)bm->width + 3) & ~3;
+	e->buf = calloc((size_t)stride * bm->rows, 1);
+	if (!e->buf)
+		return NULL;
+
+	unsigned int r;
+	for (r = 0; r < bm->rows; r++)
+		memcpy(e->buf + (size_t)r * stride,
+		       bm->buffer + (size_t)r * bm->pitch, bm->width);
+
+	e->mask = pixman_image_create_bits(PIXMAN_a8, (int)bm->width, (int)bm->rows,
+	                                   (uint32_t *)e->buf, stride);
+	if (!e->mask) {
+		free(e->buf);
+		e->buf = NULL;
+		return NULL;
+	}
+
+	e->u = u;
+	e->face = f->face;
+	e->bold = need_bold;
+	e->w = (int)bm->width;
+	e->h = (int)bm->rows;
+	e->left = f->face->glyph->bitmap_left;
+	e->top = f->face->glyph->bitmap_top;
+	return e;
+}
+
 static void
 draw_glyph(Glyph g, int col, int row)
 {
@@ -461,9 +636,8 @@ draw_glyph(Glyph g, int col, int row)
 	Color fg = resolve_color(g.fg);
 	Color bg = resolve_color(g.bg);
 	Font *f = &dc.font;
+	int need_bold = (g.mode & ATTR_BOLD) != 0;
 
-	/* if ((g.mode & ATTR_BOLD_FAINT) == ATTR_BOLD && BETWEEN(g.fg, 0, 7))
-	 *  fg = dc.col[g.fg + 8]; */
 	if (IS_SET(MODE_REVERSE)) {
 		Color t = fg;
 		fg = bg;
@@ -480,43 +654,69 @@ draw_glyph(Glyph g, int col, int row)
 
 	fill_rect(x, y, w, win.ch, bg);
 
+	if (draw_block(g.u, x, y, w, win.ch, fg))
+		return;
+
 	if ((g.mode & ATTR_BOLD) && (g.mode & ATTR_ITALIC) && dc.ibfont.face)
 		f = &dc.ibfont;
 	else if ((g.mode & ATTR_ITALIC) && dc.ifont.face)
 		f = &dc.ifont;
 	else if ((g.mode & ATTR_BOLD) && dc.bfont.face)
 		f = &dc.bfont;
+
+	if (need_bold && f->face && (f->face->style_flags & FT_STYLE_FLAG_BOLD))
+		need_bold = 0;
+
 	if (g.u != ' ' && g.u != 0 &&
-		FT_Load_Char(f->face, g.u, FT_LOAD_RENDER) == 0) {
-		FT_Bitmap *bm = &f->face->glyph->bitmap;
-	int gx = x + f->face->glyph->bitmap_left;
-	int gy = y + dc.font.ascent - f->face->glyph->bitmap_top;
-	if (bm->width > 0 && bm->rows > 0 &&
-		bm->pixel_mode == FT_PIXEL_MODE_GRAY) {
-		int stride = ((int)bm->width + 3) & ~3;
-	uint8_t *aligned = calloc((size_t)stride * bm->rows, 1);
-	if (aligned) {
-		unsigned int r;
-		pixman_image_t *mask, *src;
-		pixman_color_t pc = to_pixman(fg);
-		for (r = 0; r < bm->rows; r++)
-			memcpy(aligned + (size_t)r * stride,
-				   bm->buffer + (size_t)r * bm->pitch,
-				   bm->width);
-			mask = pixman_image_create_bits(
-				PIXMAN_a8, (int)bm->width, (int)bm->rows,
-											(uint32_t *)aligned, stride);
-			src = pixman_image_create_solid_fill(&pc);
-		if (mask && src)
-			pixman_image_composite32(
-				PIXMAN_OP_OVER, src, mask, wl.pix,
-				0, 0, 0, 0, gx, gy,
-				(int)bm->width, (int)bm->rows);
-			if (src)
-				pixman_image_unref(src);
-		if (mask)
-			pixman_image_unref(mask);
-		free(aligned);
+		FT_Load_Char(f->face, g.u, FT_LOAD_DEFAULT) == 0) {
+		FT_Bitmap *bm;
+		int gx, gy, is_bitmap;
+
+		is_bitmap = (f->face->glyph->format == FT_GLYPH_FORMAT_BITMAP);
+		if (need_bold && !is_bitmap)
+			FT_GlyphSlot_Embolden(f->face->glyph);
+		FT_Render_Glyph(f->face->glyph, FT_RENDER_MODE_NORMAL);
+
+		bm = &f->face->glyph->bitmap;
+		gx = x + f->face->glyph->bitmap_left;
+		gy = y + dc.font.ascent - f->face->glyph->bitmap_top;
+		if (bm->width > 0 && bm->rows > 0 &&
+			bm->pixel_mode == FT_PIXEL_MODE_GRAY) {
+			int stride = ((int)bm->width + 3) & ~3;
+			uint8_t *aligned = calloc((size_t)stride * bm->rows, 1);
+			if (aligned) {
+				unsigned int r;
+				pixman_image_t *mask, *src;
+				pixman_color_t pc = to_pixman(fg);
+				for (r = 0; r < bm->rows; r++)
+					memcpy(aligned + (size_t)r * stride,
+					       bm->buffer + (size_t)r * bm->pitch,
+					       bm->width);
+				mask = pixman_image_create_bits(
+					PIXMAN_a8, (int)bm->width, (int)bm->rows,
+					(uint32_t *)aligned, stride);
+				src = pixman_image_create_solid_fill(&pc);
+				if (mask && src) {
+					pixman_image_composite32(
+						PIXMAN_OP_OVER, src, mask, wl.pix,
+						0, 0, 0, 0, gx, gy,
+						(int)bm->width, (int)bm->rows);
+					if (need_bold && is_bitmap) {
+						int bw = (int)bm->width;
+						if (gx + 1 + bw > x + w)
+							bw = x + w - (gx + 1);
+						if (bw > 0)
+							pixman_image_composite32(
+								PIXMAN_OP_OVER, src, mask, wl.pix,
+								0, 0, 0, 0, gx + 1, gy,
+								bw, (int)bm->rows);
+					}
+				}
+				if (src)
+					pixman_image_unref(src);
+				if (mask)
+					pixman_image_unref(mask);
+				free(aligned);
 			}
 		}
 	}
@@ -525,6 +725,7 @@ draw_glyph(Glyph g, int col, int row)
 	if (g.mode & ATTR_STRUCK)
 		fill_rect(x, y + (int)(2 * dc.font.ascent * chscale / 3), w, 1, fg);
 }
+
 int
 xstartdraw(void)
 {
@@ -710,24 +911,31 @@ clippaste(const Arg *dummy)
 		ttywrite("\033[201~", 6, 0);
 	close(pfd[0]);
 }
+
 void
 selpaste(const Arg *dummy)
 {
-	char *s, *p;
+	char buf[4096];
+	const char *p, *end;
 	(void)dummy;
 	if (!primary_sel)
 		return;
-	s = xstrdup(primary_sel);
-	for (p = s; *p; p++)
-		if (*p == '\n')
-			*p = '\r';
 	if (IS_SET(MODE_BRCKTPASTE))
 		ttywrite("\033[200~", 6, 0);
-	ttywrite(s, strlen(s), 1);
+	p = primary_sel;
+	end = p + strlen(p);
+	while (p < end) {
+		size_t chunk = MIN((size_t)(end - p), sizeof(buf));
+		size_t i;
+		for (i = 0; i < chunk; i++)
+			buf[i] = (p[i] == '\n') ? '\r' : p[i];
+		ttywrite(buf, chunk, 1);
+		p += chunk;
+	}
 	if (IS_SET(MODE_BRCKTPASTE))
 		ttywrite("\033[201~", 6, 0);
-	free(s);
 }
+
 void
 xsetsel(char *str)
 {
@@ -747,11 +955,15 @@ numlock(const Arg *dummy)
 	(void)dummy;
 	win.mode ^= MODE_NUMLOCK;
 }
+
 static void
 cresize(int width, int height)
 {
 	static int last_col = 0, last_row = 0;
 	int col, row;
+
+	if (width > 0 && height > 0 && width == win.w && height == win.h && wl.pix)
+		return;
 	if (width > 0)
 		win.w = width;
 	if (height > 0)
@@ -771,6 +983,7 @@ cresize(int width, int height)
 		ttyresize(win.tw, win.th);
 	}
 }
+
 void
 zoomabs(const Arg *arg)
 {
@@ -1080,6 +1293,7 @@ ptr_leave(void *data, struct wl_pointer *ptr, uint32_t serial,
 	(void)serial;
 	(void)surf;
 }
+
 static void
 ptr_motion(void *data, struct wl_pointer *ptr, uint32_t time,
 		   wl_fixed_t sx, wl_fixed_t sy)
@@ -1089,8 +1303,16 @@ ptr_motion(void *data, struct wl_pointer *ptr, uint32_t time,
 	(void)time;
 	wl.ptr_x = wl_fixed_to_int(sx);
 	wl.ptr_y = wl_fixed_to_int(sy);
-	if (wl.buttons & 1)
+	if (wl.buttons & 1) {
+		if (wl.ptr_y < borderpx) {
+			Arg a = { .i = 1 };
+			kscrollup(&a);
+		} else if (wl.ptr_y > win.h - borderpx) {
+			Arg a = { .i = 1 };
+			kscrolldown(&a);
+		}
 		selextend(evcol_px(wl.ptr_x), evrow_px(wl.ptr_y), SEL_REGULAR, 0);
+	}
 }
 
 static void
